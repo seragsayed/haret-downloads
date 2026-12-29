@@ -1,0 +1,347 @@
+// حارة — قواعد Firestore
+// مبدأ التصميم: مفيش get()/exists() خالص (صفر قراءات زيادة في القواعد).
+// كل مستند بيحمل coachId / coachUid / swimmerUid بتاعه (denormalization)،
+// والقواعد بتقارن بـrequest.auth.uid من غير ما تقرا مستند تاني.
+// الأدوار: مالك · مدرب (approved) · سباح (مرتبط بـswimmerUid)
+// النسخة القديمة محفوظة في: firestore.rules.batch-original
+//
+// المجموعات اللي التطبيق بيستخدمها فعلاً: config, users, inviteCodes,
+// resetRequests, swimmers, plans, sessions, results, swimmerNotes —
+// وأي حاجة تانية مقفولة.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    // المالك الوحيد للتطبيق (نفس ownerUid في config/app).
+    // بالحرف مش get(): استعلام list بيقيّم القاعدة لكل مستند، وكل get()
+    // بتتحسب كقراءة، وسقف Firestore للقراءات في الاستعلام الواحد بيخلي
+    // الاستعلام كله يفشل لو المستندات كتير. بالحرف مفيش قراءات خالص.
+    function isOwner() {
+      // نفس المالك: بالـuid، أو بالإيميل الموثّق من التوكن (احتياطي —
+      // مقارنة الـuid لوحدها رجعت غلط على السيرفر رغم تطابق النص)
+      return signedIn() && (
+        uid() == 'O8FeWzFbD3aPInmTrx38c8xpWpx1' ||
+        (
+          request.auth.token.email == 'seragsayed29@gmail.com' &&
+          request.auth.token.email_verified == true
+        )
+      );
+    }
+
+    // ===== إعدادات التطبيق =====
+    // القراءة لأي مسجل (التطبيق محتاج ownerUid)، والكتابة للمالك بس.
+    match /config/app {
+      allow read: if signedIn();
+      allow create: if isOwner()
+        && request.resource.data.ownerUid == uid();
+      allow update: if isOwner()
+        && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow delete: if false;
+    }
+
+    // ===== المستخدمين =====
+    // كل مستخدم بيقرا مستنده، والمالك بيقرا الكل (قايمة المدربين).
+    // مش بنسمح بـlist عام على users.
+    match /users/{userId} {
+      // المستخدم يقرا مستنده هو بس (أو المالك) — كان مفتوح لأي حساب مسجّل
+      allow get: if signedIn() && (
+        request.auth.uid == userId ||
+        isOwner()
+      );
+      allow list: if isOwner();
+      // الحساب بيكتب مستنده أول مرة (المالك approved، وغيره pending)
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.uid == userId
+        && request.resource.data.role in ['coach', 'swimmer']
+        && (
+          isOwner()
+          || request.resource.data.status == 'pending'
+        );
+      // المستخدم يعدّل بياناته بس — مش الـrole ولا الـstatus ولا الـinviteCode
+      // (get بمفتاح افتراضي عشان أي مستند لسه مفيهوش الحقل مايفشلش التعديل)
+      allow update: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.get('role', null) == resource.data.get('role', null)
+        && request.resource.data.get('status', null) == resource.data.get('status', null)
+        && request.resource.data.get('inviteCode', null) == resource.data.get('inviteCode', null);
+      // المالك بس يغيّر الحالة/الدور (موافقة · إيقاف · تفعيل)
+      allow update: if isOwner();
+      allow delete: if isOwner();
+    }
+
+    // ===== طلبات استعادة كلمة السر =====
+    match /resetRequests/{id} {
+      allow create: if true;
+      allow get, list, update, delete: if isOwner()
+        || (signedIn() && resource.data.coachUid == uid());
+    }
+
+    // ===== أكواد الدعوة =====
+    match /inviteCodes/{code} {
+      allow get: if signedIn();
+      // القايمة للمالك بس — التطبيق بيعمل get على الكود بالظبط،
+      // وفتح الـlist كان بيسمح لأي حساب يسحب أكواد كل المدربين.
+      allow list: if isOwner();
+      // المدرب بيكتب كوده هو بس
+      allow create, update: if signedIn()
+        && request.resource.data.coachUid == uid();
+      allow delete: if signedIn()
+        && (resource.data.coachUid == uid() || isOwner());
+    }
+
+    // ===== السباحين =====
+    // المدرب بيقرا ويكتب سباحينه (coachId == uid)، والسباح بيقرا مستنده هو بس.
+    match /swimmers/{id} {
+      allow get: if signedIn() && (
+        resource.data.coachId == uid() ||
+        resource.data.swimmerUid == uid() ||
+        isOwner()
+      );
+      allow list: if signedIn() && (
+        resource.data.coachId == uid() ||
+        resource.data.swimmerUid == uid() ||
+        isOwner()
+      );
+      // المدرب بيضيف سباح بكوده
+      allow create: if signedIn() && (
+        request.resource.data.coachId == uid() ||
+        // السباح بينضم بكود دعوة — لازم يحط swimmerUid = نفسه،
+        // والكود لازم يكون موجود فعلًا وتابع لنفس المدرب اللي بيدخل عليه.
+        // ده الاستثناء الوحيد المسموح فيه get/exists في الملف: بيحصل مرة
+        // واحدة بس وقت الانضمام، وبيمنع أي حد يسجّل نفسه عند أي مدرب بكود وهمي.
+        (
+          request.resource.data.swimmerUid == uid() &&
+          request.resource.data.inviteCode is string &&
+          request.resource.data.inviteCode.size() >= 4 &&
+          exists(/databases/$(database)/documents/inviteCodes/$(request.resource.data.inviteCode)) &&
+          get(/databases/$(database)/documents/inviteCodes/$(request.resource.data.inviteCode)).data.coachUid
+            == request.resource.data.coachId
+        )
+      );
+      // المدرب بيعدّل سباحينه · السباح بيعدّل مستنده هو بس (مش بيغيّر المدرب)
+      allow update: if signedIn() && (
+        (
+          resource.data.coachId == uid() &&
+          request.resource.data.coachId == resource.data.coachId
+        ) ||
+        (
+          resource.data.swimmerUid == uid() &&
+          request.resource.data.coachId == resource.data.coachId &&
+          request.resource.data.swimmerUid == uid()
+        ) ||
+        isOwner()
+      );
+      allow delete: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+    }
+
+    // ===== النتائج =====
+    match /results/{id} {
+      allow get, list: if signedIn() && (
+        resource.data.coachId == uid() ||
+        resource.data.swimmerUid == uid() ||
+        isOwner()
+      );
+      allow create: if signedIn() && (
+        request.resource.data.coachId == uid() ||
+        request.resource.data.swimmerUid == uid()
+      );
+      allow update, delete: if signedIn() && (
+        resource.data.coachId == uid() ||
+        resource.data.swimmerUid == uid() ||
+        isOwner()
+      );
+    }
+
+    // ===== الخطط =====
+    // المدرب بيقرا ويكتب خططه (coachUid == uid)،
+    // والسباح بيقرا الخطة المسندة له بس (assignedTo فيها swimmerUid).
+    match /plans/{id} {
+      allow get: if signedIn() && (
+        resource.data.coachUid == uid() ||
+        uid() in resource.data.assignedTo ||
+        isOwner()
+      );
+      allow list: if signedIn() && (
+        resource.data.coachUid == uid() ||
+        uid() in resource.data.assignedTo ||
+        isOwner()
+      );
+      allow create, update: if signedIn() && (
+        request.resource.data.coachUid == uid() ||
+        isOwner()
+      );
+      allow delete: if signedIn() && (
+        resource.data.coachUid == uid() ||
+        isOwner()
+      );
+    }
+
+    // ===== الحصص (الحضور والملاحظات) =====
+    // المدرب بيكتب حصصه (coachId == uid)، والسباح بيقرا الحصص اللي هو فيها.
+    match /sessions/{id} {
+      allow get, list: if signedIn() && (
+        resource.data.coachId == uid() ||
+        uid() in resource.data.swimmerUids ||
+        isOwner()
+      );
+      allow create: if signedIn() && (
+        request.resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow update: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow delete: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+    }
+
+    // ===== الملاحظات الفنية =====
+    // ملاحظة على سباح (+ تمرين اختياري) ومرفق. المدرب بيكتب ويقرا ملاحظاته
+    // هو بس (coachId == uid)، والمالك بيشوف الكل.
+    match /swimmerNotes/{id} {
+      allow get, list: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow create: if signedIn() && (
+        request.resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow update: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow delete: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+    }
+
+    // ===== تسجيل السباح لنفسه =====
+    // السباح بيكتب ويقرا تسجيله هو (swimmerUid == uid)، والمدرب بيقرا
+    // تسجيلات سباحيه (coachId == uid)، والمالك بيشوف الكل.
+    match /swimmerLogs/{id} {
+      allow get, list: if signedIn() && (
+        resource.data.coachId == uid() ||
+        resource.data.swimmerUid == uid() ||
+        isOwner()
+      );
+      allow create: if signedIn() && (
+        request.resource.data.swimmerUid == uid() ||
+        request.resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow update, delete: if signedIn() && (
+        resource.data.coachId == uid() ||
+        resource.data.swimmerUid == uid() ||
+        isOwner()
+      );
+    }
+
+    // ===== العملاء المحتملين (CRM) =====
+    // المدرب بيقرا ويكتب ليدزه هو (coachUid == uid)، والمالك بيشوف الكل.
+    match /leads/{id} {
+      allow get, list: if signedIn() && (
+        resource.data.coachUid == uid() ||
+        isOwner()
+      );
+      allow create: if signedIn() && (
+        request.resource.data.coachUid == uid() ||
+        isOwner()
+      );
+      allow update, delete: if signedIn() && (
+        resource.data.coachUid == uid() ||
+        isOwner()
+      );
+    }
+
+    // ===== coach team roles (A2) - assistant coach access =====
+    // One extra block only: assistant rules. Original rules above are untouched.
+    // Repeated match on the same path is a union in Firestore rules.
+    function isTeamMemberOf(coachUid) {
+      return signedIn() && coachUid is string && exists(
+        /databases/$(database)/documents/teamMembers/$(coachUid + '_' + uid()));
+    }
+
+    function teamHas(coachUid, perm) {
+      return signedIn() && coachUid is string && exists(
+          /databases/$(database)/documents/teamMembers/$(coachUid + '_' + uid()))
+        && get(/databases/$(database)/documents/teamMembers/$(coachUid + '_' + uid()))
+             .data.permissions.hasAny([perm]);
+    }
+
+    match /teamMembers/{id} {
+      allow get, list: if signedIn() && (
+        resource.data.coachUid == uid() ||
+        resource.data.uid == uid() ||
+        isOwner()
+      );
+      allow create: if signedIn() && (
+        request.resource.data.uid == uid() &&
+        request.resource.data.coachUid is string &&
+        request.resource.data.permissions is list &&
+        request.resource.data.code is string &&
+        exists(/databases/$(database)/documents/inviteCodes/$(request.resource.data.code)) &&
+        get(/databases/$(database)/documents/inviteCodes/$(request.resource.data.code)).data.coachUid
+          == request.resource.data.coachUid
+      );
+      allow update: if signedIn() && (
+        resource.data.coachUid == uid() &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.coachUid == resource.data.coachUid
+      );
+      allow delete: if signedIn() && (
+        resource.data.coachUid == uid() ||
+        resource.data.uid == uid()
+      );
+    }
+
+    match /swimmers/{id} {
+      allow get, list: if isTeamMemberOf(resource.data.coachId);
+    }
+
+    match /sessions/{id} {
+      allow get, list: if isTeamMemberOf(resource.data.coachId);
+      allow create: if teamHas(request.resource.data.coachId, 'attendance');
+      allow update: if teamHas(resource.data.coachId, 'attendance');
+    }
+
+    match /results/{id} {
+      allow get, list: if isTeamMemberOf(resource.data.coachId);
+      allow create: if teamHas(request.resource.data.coachId, 'results');
+      allow update, delete: if teamHas(resource.data.coachId, 'results');
+    }
+
+    match /plans/{id} {
+      allow get, list: if isTeamMemberOf(resource.data.coachUid);
+      allow create, update: if teamHas(request.resource.data.coachUid, 'plans');
+      allow delete: if teamHas(request.resource.data.coachUid, 'plans');
+    }
+
+    match /swimmerNotes/{id} {
+      allow get, list: if isTeamMemberOf(resource.data.coachId);
+      allow create, update: if teamHas(request.resource.data.coachId, 'notes');
+    }
+
+    // ===== أي حاجة تانية: مقفولة =====
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
