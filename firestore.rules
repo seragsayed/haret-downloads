@@ -350,6 +350,40 @@ service cloud.firestore {
     }
 
     // ===== أي حاجة تانية: مقفولة =====
+    // ===== حساب العائلة =====
+    // families/{id}: القراءة بالـid لأي مسجل (عشان الانضمام بكود)، والـlist
+    // للأعضاء بس، والكتابة لولي الأمر أو للعضو اللي بيضيف/يشيل نفسه.
+    match /families/{familyId} {
+      allow get: if signedIn();
+      allow list: if signedIn() && uid() in resource.data.memberUids;
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == uid()
+        && uid() in request.resource.data.memberUids;
+      allow update: if signedIn() && (
+        resource.data.ownerUid == uid() ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['members', 'memberUids']) &&
+          (
+            request.resource.data.memberUids.hasAll(resource.data.memberUids) ||
+            request.resource.data.memberUids ==
+              resource.data.memberUids.removeAll([uid()])
+          )
+        )
+      );
+      allow delete: if signedIn() && resource.data.ownerUid == uid();
+    }
+
+    // familyCodes/{code}: تحويل كود الانضمام لـfamilyId — قراءة بالـid لأي مسجل.
+    match /familyCodes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.ownerUid == uid();
+      allow update: if signedIn()
+        && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow delete: if signedIn() && resource.data.ownerUid == uid();
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }
