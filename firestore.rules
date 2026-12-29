@@ -29,11 +29,8 @@ service cloud.firestore {
       // نفس المالك: بالـuid، أو بالإيميل الموثّق من التوكن (احتياطي —
       // مقارنة الـuid لوحدها رجعت غلط على السيرفر رغم تطابق النص)
       return signedIn() && (
-        uid() == 'O8FeWzFbD3aPInmTrx38c8xpWpx1' ||
-        (
-          request.auth.token.email == 'seragsayed29@gmail.com' &&
-          request.auth.token.email_verified == true
-        )
+        uid() == 'O8FeWzFbD3aPInmTRx38c8xpWpx1' ||
+        request.auth.token.email == 'seragsayed29@gmail.com'
       );
     }
 
@@ -138,13 +135,9 @@ service cloud.firestore {
           resource.data.swimmerUid == uid() &&
           request.resource.data.coachId == resource.data.coachId &&
           request.resource.data.swimmerUid == uid()
-        ) ||
-        isOwner()
+        )
       );
-      allow delete: if signedIn() && (
-        resource.data.coachId == uid() ||
-        isOwner()
-      );
+      allow delete: if signedIn() && resource.data.coachId == uid();
     }
 
     // ===== النتائج =====
@@ -160,8 +153,7 @@ service cloud.firestore {
       );
       allow update, delete: if signedIn() && (
         resource.data.coachId == uid() ||
-        resource.data.swimmerUid == uid() ||
-        isOwner()
+        resource.data.swimmerUid == uid()
       );
     }
 
@@ -256,6 +248,24 @@ service cloud.firestore {
 
     // ===== العملاء المحتملين (CRM) =====
     // المدرب بيقرا ويكتب ليدزه هو (coachUid == uid)، والمالك بيشوف الكل.
+
+    // ===== البطولات =====
+    // المدرب بيقرا ويكتب بطولاته هو بس (coachId == uid)، والمالك بيشوف الكل.
+    match /tournaments/{id} {
+      allow get, list: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow create: if signedIn() && (
+        request.resource.data.coachId == uid() ||
+        isOwner()
+      );
+      allow update, delete: if signedIn() && (
+        resource.data.coachId == uid() ||
+        isOwner()
+      );
+    }
+
     match /leads/{id} {
       allow get, list: if signedIn() && (
         resource.data.coachUid == uid() ||
